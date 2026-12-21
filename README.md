@@ -1,3 +1,11 @@
+# llama2.c · Inference tracer
+
+This fork of [karpathy/llama2.c](https://github.com/karpathy/llama2.c) adds `-a trace.html` to the C runner. Follow one prediction from prompt to token ID, embedding, attention, FFN, logits, softmax and top-p sampling. The viewer runs locally in your browser, without a server or Python.
+
+**[Build the runner and trace your first prediction →](doc/tracing.md)**
+
+[![Attention heatmap and the selected query, key and weighted value in the inference viewer](assets/trace-attention.png)](doc/tracing.md)
+
 ## llama2.c
 
 <p align="center">
@@ -19,7 +27,7 @@ Please note that this repo started recently as a fun weekend project: I took my 
 First, navigate to the folder where you keep your projects and clone this repository to this folder:
 
 ```bash
-git clone https://github.com/karpathy/llama2.c.git
+git clone https://github.com/LeoUpperThrower4/llama2.c.git
 ```
 
 Then, open the repository folder:
@@ -63,6 +71,20 @@ You can also prompt the model with a prefix or a number of additional command li
 There is also an even better 110M param model available, see [models](#models).
 
 Quick note on sampling, the recommendation for ~best results is to sample with `-t 1.0 -p 0.9`, i.e. temperature 1.0 (default) but also top-p sampling at 0.9 (default). Intuitively, top-p ensures that tokens with tiny probabilities do not get sampled, so we can't get "unlucky" during sampling, and we are less likely to go "off the rails" afterwards. More generally, to control the diversity of samples use either the temperature (i.e. vary `-t` between 0 and 1 and keep top-p off with `-p 0`) or the top-p value (i.e. vary `-p` between 0 and 1 and keep `-t 1`), but not both. Nice explainers on LLM sampling strategies include [this](https://peterchng.com/blog/2023/05/02/token-selection-strategies-top-k-top-p-and-temperature/), [this](https://docs.cohere.com/docs/controlling-generation-with-top-k-top-p) or [this](https://huggingface.co/blog/how-to-generate).
+
+### Walk through a prediction
+
+After `make run`, try this from the repo root:
+
+```bash
+./run stories15M.bin -i "Once upon a time, there was a" -s 42 -n 14 -a trace.html
+```
+
+Open `trace.html` in a browser. Start with the last prompt token and use the arrow buttons to follow its ID into the embedding table, through attention and the feed-forward network in each layer, then through logits, softmax and top-p sampling. Click a stage to jump ahead. On the attention map, click a cell to inspect a query/key dot product and its weighted value. **Next token** feeds the sampled ID back into the embedding table.
+
+The viewer records what `run.c` actually did. Earlier prompt positions use the next supplied ID instead of sampling. With `-t 0`, greedy decoding skips softmax and top-p. With `-p 0` or `-p 1`, the sampler uses the full distribution.
+
+`-a` requires a new filename and works in generate mode only. The offline HTML includes your prompt, model activations, vocabulary, logits and sampling data. Keep `-n` small: the example above is about 14 MB, and recording the trace slows inference.
 
 ## Meta's Llama 2 models
 

@@ -1,0 +1,8 @@
+# Local builds and TinyStories checkpoints
+/run
+/runq
+/testc
+/stories*.bin
+
+# Generated traces can include private prompts and model data.
+/*.html

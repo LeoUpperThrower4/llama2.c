@@ -68,6 +68,7 @@ typedef struct {
     Config config; // the hyperparameters of the architecture (the blueprint)
     TransformerWeights weights; // the weights of the model
     RunState state; // buffers for the "wave" of activations in the forward pass
+    FILE *trace; // optional visualization of the forward pass
     // some more state needed to properly clean up the memory mapping (sigh)
     int fd; // file descriptor for memory mapping
     float* data; // memory mapped data pointer
@@ -166,6 +167,7 @@ void build_transformer(Transformer *t, char* checkpoint_path) {
     read_checkpoint(checkpoint_path, &t->config, &t->weights, &t->fd, &t->data, &t->file_size);
     // allocate the RunState buffers
     malloc_run_state(&t->state, &t->config);
+    t->trace = NULL;
 }
 
 void free_transformer(Transformer* t) {
@@ -228,12 +230,43 @@ void matmul(float* xout, float* x, float* w, int n, int d) {
     }
 }
 
+// Emit arrays as JavaScript literals in the standalone inference viewer.
+static void write_vector(FILE *file, const float *v, int n) {
+    fputc('[', file);
+    for (int i = 0; i < n; i++) fprintf(file, "%.9g,", v[i]);
+    fputc(']', file);
+}
+
+static void trace_vector(FILE *file, const char *name, const float *v, int n) {
+    if (!file) return;
+    fprintf(file, "%s:", name);
+    write_vector(file, v, n);
+    fputc(',', file);
+}
+
+static void write_attention(FILE *file, Config *p, RunState *s, int pos) {
+    int d = p->dim / p->n_heads;
+    int kv_mul = p->n_heads / p->n_kv_heads;
+    fputs("heads:[\n", file);
+    for (int h = 0; h < p->n_heads; h++) {
+        int kv = (h / kv_mul) * d;
+        fputs("{q:", file);   write_vector(file, s->q + h*d, d);
+        fputs(",k:", file);   write_vector(file, s->k + kv, d);
+        fputs(",v:", file);   write_vector(file, s->v + kv, d);
+        fputs(",a:", file);   write_vector(file, s->att + h*p->seq_len, pos+1);
+        fputs(",out:", file); write_vector(file, s->xb + h*d, d);
+        fputs("},\n", file);
+    }
+    fputs("],\n", file);
+}
+
 float* forward(Transformer* transformer, int token, int pos) {
 
     // a few convenience variables
     Config* p = &transformer->config;
     TransformerWeights* w = &transformer->weights;
     RunState* s = &transformer->state;
+    FILE *trace = transformer->trace;
     float *x = s->x;
     int dim = p->dim;
     int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
@@ -244,12 +277,16 @@ float* forward(Transformer* transformer, int token, int pos) {
     // copy the token embedding into x
     float* content_row = w->token_embedding_table + token * dim;
     memcpy(x, content_row, dim*sizeof(*x));
+    trace_vector(trace, "embedding", x, dim);
+    if (trace) fputs("layers:[\n", trace);
 
     // forward all the layers
     for(unsigned long long l = 0; l < p->n_layers; l++) {
 
         // attention rmsnorm
         rmsnorm(s->xb, x, w->rms_att_weight + l*dim, dim);
+        if (trace) fputs("{", trace);
+        trace_vector(trace, "norm", s->xb, dim);
 
         // key and value point to the kv cache
         int loff = l * p->seq_len * kv_dim; // kv cache layer offset for convenience
@@ -318,6 +355,8 @@ float* forward(Transformer* transformer, int token, int pos) {
             }
         }
 
+        if (trace) write_attention(trace, p, s, pos);
+
         // final matmul to get the output of the attention
         matmul(s->xb2, s->xb, w->wo + l*dim*dim, dim, dim);
 
@@ -326,13 +365,19 @@ float* forward(Transformer* transformer, int token, int pos) {
             x[i] += s->xb2[i];
         }
 
+        trace_vector(trace, "projected", s->xb2, dim);
+        trace_vector(trace, "mid", x, dim);
+
         // ffn rmsnorm
         rmsnorm(s->xb, x, w->rms_ffn_weight + l*dim, dim);
+        trace_vector(trace, "ffnNorm", s->xb, dim);
 
         // Now for FFN in PyTorch we have: self.w2(F.silu(self.w1(x)) * self.w3(x))
         // first calculate self.w1(x) and self.w3(x)
         matmul(s->hb, s->xb, w->w1 + l*dim*hidden_dim, dim, hidden_dim);
         matmul(s->hb2, s->xb, w->w3 + l*dim*hidden_dim, dim, hidden_dim);
+        trace_vector(trace, "gate", s->hb, hidden_dim);
+        trace_vector(trace, "up", s->hb2, hidden_dim);
 
         // SwiGLU non-linearity
         for (int i = 0; i < hidden_dim; i++) {
@@ -346,18 +391,25 @@ float* forward(Transformer* transformer, int token, int pos) {
 
         // final matmul to get the output of the ffn
         matmul(s->xb, s->hb, w->w2 + l*dim*hidden_dim, hidden_dim, dim);
+        trace_vector(trace, "hidden", s->hb, hidden_dim);
+        trace_vector(trace, "down", s->xb, dim);
 
         // residual connection
         for (int i = 0; i < dim; i++) {
             x[i] += s->xb[i];
         }
+        trace_vector(trace, "out", x, dim);
+        if (trace) fputs("},\n", trace);
     }
 
     // final rmsnorm
     rmsnorm(x, x, w->rms_final_weight, dim);
+    if (trace) fputs("],\n", trace);
+    trace_vector(trace, "finalNorm", x, dim);
 
     // classifier into logits
     matmul(s->logits, x, w->wcls, p->dim, p->vocab_size);
+    trace_vector(trace, "logits", s->logits, p->vocab_size);
     return s->logits;
 }
 
@@ -621,7 +673,7 @@ int compare(const void* a, const void* b) {
     return 0;
 }
 
-int sample_topp(float* probabilities, int n, float topp, ProbIndex* probindex, float coin) {
+int sample_topp(float* probabilities, int n, float topp, ProbIndex* probindex, float coin, FILE *trace) {
     // top-p sampling (or "nucleus sampling") samples from the smallest set of
     // tokens that exceed probability topp. This way we never sample tokens that
     // have very low probabilities and are less likely to go "off the rails".
@@ -650,6 +702,13 @@ int sample_topp(float* probabilities, int n, float topp, ProbIndex* probindex, f
             last_idx = i;
             break; // we've exceeded topp by including last_idx
         }
+    }
+
+    // Preserve the actual sorted nucleus, including tie order and fp32 rounding.
+    if (trace) {
+        fprintf(trace, "mass:%.9g,kept:[", cumulative_prob);
+        for (int i = 0; i <= last_idx; i++) fprintf(trace, "%d,", probindex[i].index);
+        fputs("],", trace);
     }
 
     // sample from the truncated list
@@ -688,7 +747,7 @@ float random_f32(unsigned long long *state) { // random float32 in [0,1)
     return (random_u32(state) >> 8) / 16777216.0f;
 }
 
-int sample(Sampler* sampler, float* logits) {
+int sample(Sampler* sampler, float* logits, FILE *trace) {
     // sample the token given the logits and some hyperparameters
     int next;
     if (sampler->temperature == 0.0f) {
@@ -701,13 +760,15 @@ int sample(Sampler* sampler, float* logits) {
         softmax(logits, sampler->vocab_size);
         // flip a (float) coin (this is our source of entropy for sampling)
         float coin = random_f32(&sampler->rng_state);
+        trace_vector(trace, "probs", logits, sampler->vocab_size);
+        if (trace) fprintf(trace, "coin:%.9g,", coin);
         // we sample from this distribution to get the next token
         if (sampler->topp <= 0 || sampler->topp >= 1) {
             // simply sample from the predicted probability distribution
             next = sample_mult(logits, sampler->vocab_size, coin);
         } else {
             // top-p (nucleus) sampling, clamping the least likely tokens to zero
-            next = sample_topp(logits, sampler->vocab_size, sampler->topp, sampler->probindex, coin);
+            next = sample_topp(logits, sampler->vocab_size, sampler->topp, sampler->probindex, coin, trace);
         }
     }
     return next;
@@ -726,6 +787,29 @@ long time_in_ms() {
 // ----------------------------------------------------------------------------
 // generation loop
 
+static FILE *open_trace(const char *path) {
+    FILE *viewer = fopen("doc/inference.html.in", "rb");
+    if (!viewer) { perror("doc/inference.html.in"); exit(EXIT_FAILURE); }
+    FILE *file = fopen(path, "wbx"); // never overwrite a checkpoint or existing trace
+    if (!file) { perror(path); exit(EXIT_FAILURE); }
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), viewer)) > 0) fwrite(buf, 1, n, file);
+    if (ferror(viewer)) { perror("reading inference viewer"); exit(EXIT_FAILURE); }
+    fclose(viewer);
+    return file;
+}
+
+// Quote prompt text and vocabulary entries as JS strings. Escape '<' so it can't end the script.
+static void write_string(FILE *file, const char *piece) {
+    fputc('"', file);
+    for (const unsigned char *p = (const unsigned char *)piece; *p; p++) {
+        if (*p < 32 || *p == '<' || *p == '"' || *p == '\\') fprintf(file, "\\u%04x", *p);
+        else fputc(*p, file);
+    }
+    fputc('"', file);
+}
+
 void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, char *prompt, int steps) {
     char *empty_prompt = "";
     if (prompt == NULL) { prompt = empty_prompt; }
@@ -739,6 +823,20 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
         exit(EXIT_FAILURE);
     }
 
+    FILE *trace = transformer->trace;
+    if (trace) {
+        fputs("<script>show({prompt:", trace);
+        write_string(trace, prompt);
+        fprintf(trace, ",temperature:%.9g,topp:%.9g,ids:[", sampler->temperature, sampler->topp);
+        for (int i = 0; i < num_prompt_tokens; i++) fprintf(trace, "%d,", prompt_tokens[i]);
+        fputs("],vocab:[", trace);
+        for (int i = 0; i < tokenizer->vocab_size; i++) {
+            write_string(trace, tokenizer->vocab[i]);
+            fputc(',', trace);
+        }
+        fputs("]},[\n", trace);
+    }
+
     // start the main loop
     long start = 0;  // used to time our code, only initialized after first iteration
     int next;        // will store the next token in the sequence
@@ -746,7 +844,7 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
     int pos = 0;     // position in the sequence
     while (pos < steps) {
 
-        // forward the transformer to get logits for the next token
+        if (trace) fprintf(trace, "{id:%d,", token);
         float* logits = forward(transformer, token, pos);
 
         // advance the state machine
@@ -755,7 +853,12 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
             next = prompt_tokens[pos + 1];
         } else {
             // otherwise sample the next token from the logits
-            next = sample(sampler, logits);
+            next = sample(sampler, logits, trace);
+        }
+        if (trace) {
+            int dim = transformer->config.dim;
+            trace_vector(trace, "classifier", transformer->weights.wcls + (size_t)next*dim, dim);
+            fprintf(trace, "next:%d},\n", next);
         }
         pos++;
 
@@ -868,7 +971,7 @@ void chat(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler,
 
         // forward the transformer to get logits for the next token
         float* logits = forward(transformer, token, pos);
-        next = sample(sampler, logits);
+        next = sample(sampler, logits, NULL);
         pos++;
 
         if (user_idx >= num_prompt_tokens && next != 2) {
@@ -900,6 +1003,7 @@ void error_usage() {
     fprintf(stderr, "  -z <string> optional path to custom tokenizer\n");
     fprintf(stderr, "  -m <string> mode: generate|chat, default: generate\n");
     fprintf(stderr, "  -y <string> (optional) system prompt in chat mode\n");
+    fprintf(stderr, "  -a <path>   write new inference trace HTML (generate only; try -n 14)\n");
     exit(EXIT_FAILURE);
 }
 
@@ -908,6 +1012,7 @@ int main(int argc, char *argv[]) {
     // default parameters
     char *checkpoint_path = NULL;  // e.g. out/model.bin
     char *tokenizer_path = "tokenizer.bin";
+    char *trace_path = NULL;
     float temperature = 1.0f;   // 0.0 = greedy deterministic. 1.0 = original. don't set higher
     float topp = 0.9f;          // top-p in nucleus sampling. 1.0 = off. 0.9 works well, but slower
     int steps = 256;            // number of steps to run for
@@ -932,10 +1037,12 @@ int main(int argc, char *argv[]) {
         else if (argv[i][1] == 'z') { tokenizer_path = argv[i + 1]; }
         else if (argv[i][1] == 'm') { mode = argv[i + 1]; }
         else if (argv[i][1] == 'y') { system_prompt = argv[i + 1]; }
+        else if (argv[i][1] == 'a') { trace_path = argv[i + 1]; }
         else { error_usage(); }
     }
 
     // parameter validation/overrides
+    if (trace_path && strcmp(mode, "generate") != 0) error_usage();
     if (rng_seed <= 0) rng_seed = (unsigned int)time(NULL);
     if (temperature < 0.0) temperature = 0.0;
     if (topp < 0.0 || 1.0 < topp) topp = 0.9;
@@ -956,7 +1063,16 @@ int main(int argc, char *argv[]) {
 
     // run!
     if (strcmp(mode, "generate") == 0) {
+        if (trace_path) transformer.trace = open_trace(trace_path);
         generate(&transformer, &tokenizer, &sampler, prompt, steps);
+        if (transformer.trace) {
+            fputs("]);</script>\n", transformer.trace);
+            if (ferror(transformer.trace) || fclose(transformer.trace) != 0) {
+                perror(trace_path);
+                return EXIT_FAILURE;
+            }
+            fprintf(stderr, "Inference viewer: %s\n", trace_path);
+        }
     } else if (strcmp(mode, "chat") == 0) {
         chat(&transformer, &tokenizer, &sampler, prompt, system_prompt, steps);
     } else {

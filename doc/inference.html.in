@@ -1,0 +1,497 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>From prompt to prediction · llama2.c</title>
+<style>
+* { box-sizing: border-box }
+body { margin: 0 auto; padding: 28px 20px; max-width: 1160px; background: #f6f6f1; color: #192e37; font: 15px/1.45 system-ui, sans-serif }
+header, .row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px }
+h1, h2, p { margin: 0 }
+h1 { font-size: 32px; letter-spacing: -.04em }
+h2 { font-size: 18px; letter-spacing: -.02em }
+p, label, small { font-size: 13px; color: #53666e }
+code, button, select, output { font: 14px ui-monospace, monospace }
+code { color: #066b62 }
+select, button { color: inherit; background: white; cursor: pointer; border-radius: 5px; border: 1px solid #c6d2d2; padding: 6px }
+select { max-width: 155px; color: #192e37 }
+button:hover { outline: 2px solid #132e3e }
+section { margin-top: 16px; padding: 18px; background: white; border-radius: 12px; border: 1px solid #dce1dd; min-width: 0 }
+#tokens { margin-top: 10px; max-height: 150px; overflow: auto; padding: 3px }
+button { padding: 4px; margin: 1px; border: 0; border-bottom: 3px solid transparent; white-space: pre }
+button.query { border-color: #142c40 }
+button.key { box-shadow: inset 0 0 0 2px #ed9321 }
+main, #matrices { display: grid; grid-template-columns: 1fr 1fr; gap: 16px }
+canvas { display: block; width: 100%; cursor: crosshair }
+#map { aspect-ratio: 1 }
+#matrices { grid-template-columns: repeat(3, 1fr); margin-top: 14px }
+#matrices canvas { margin: 6px 0 }
+.bar { display: inline-block; width: 92px; height: 10px; margin: 0 4px; background: linear-gradient(90deg,#eef6f5,#007569); border-radius: 2px }
+.signed { background: linear-gradient(90deg,#296bc0,#f5f6f7,#dc5727) }
+.strip { display: grid; grid-template-columns: 88px 1fr; align-items: center; margin: 8px 0; font: 14px ui-monospace,monospace }
+.strip canvas { height: 28px }
+.math { padding: 10px 12px; background: #eef6f5; border-radius: 6px; margin-top: 12px }
+output { display: block; color: #00685e; font-weight: bold; margin-top: 4px }
+hr { border: 0; border-top: 1px solid #e0e6e3; margin: 18px 0 }
+#tip { position: fixed; pointer-events: none; background: #142c40; color: white; padding: 6px 10px; border-radius: 5px; font: 13px monospace; max-width: 95vw }
+@media(max-width: 800px) { main, #matrices {grid-template-columns: 1fr; gap: 0} body {padding: 16px 8px} section {padding: 12px} }
+[hidden] { display: none !important }
+#tabs { display: flex; gap: 3px; flex-wrap: wrap; margin-top: 18px }
+#tabs button { padding: 10px 8px; flex: 1; background: #e6ebe8; font: 600 14px system-ui }
+#tabs .active, #next { color: white; background: #086b62 }
+#next, #back { padding: 9px 14px; border: 1px solid #c6d2d2 }
+button:disabled { opacity: .45; cursor: default; outline: none }
+#controls { position: sticky; top: 0; z-index: 1; background: #f6f6f1; padding: 9px 0; border-bottom: 1px solid #dce1dd }
+#tokens button, .pieces button { padding: 6px 9px }
+button small { display: block; font-size: 11px; color: inherit; opacity: .85 }
+.pieces { display: flex; flex-wrap: wrap; margin: 12px 0; align-items: center; gap: 4px }
+.pieces button { background: #eef4f3 }
+.pieces .query { background: #bbe2d9 }
+#panel h2, #projection h2 { margin-bottom: 6px }
+#panel .strip, #projection .strip { grid-template-columns: min(27%, 172px) 1fr; gap: 8px }
+#panel p, #projection p { font-size: 14px; margin: 6px 0 }
+#panel .math { margin: 14px 0; overflow-wrap: anywhere; white-space: pre-wrap }
+#panel input { width: min(380px, 70%); accent-color: #086b62; vertical-align: middle }
+#panel canvas.matrix { width: min(100%, 780px); margin: 16px auto }
+.table { overflow-x: auto; margin-top: 10px; max-height: 440px }
+table { width: 100%; font: 13px ui-monospace, monospace; text-align: right; border-spacing: 0; white-space: nowrap }
+th, td { padding: 7px 9px; border-bottom: 1px solid #e1e8e6 }
+th { background: #f3f6f4; position: sticky; top: 0 }
+td:nth-child(2), th:nth-child(2) { text-align: left }
+tr.chosen { background: #d5eee7; font-weight: bold }
+tr.cut { color: #79878b }
+.meter { display: flex; height: 30px; position: relative; border-radius: 4px; background: #e6ebe8; margin: 10px 0 }
+.meter i { position: absolute; top: -4px; bottom: -4px; width: 3px; background: #182e3e }
+.meter span { background: #73bdb0 }
+.meter span.pick { background: #ed9321 }
+#tip { z-index: 2 }
+@media(max-width: 520px) { h1 {font-size: 26px} #controls {position: static} .strip {font-size: 12px} }
+</style>
+<header>
+  <div><code>llama2.c / inference trace</code><h1>From prompt to prediction</h1></div>
+  <p id="model"></p>
+</header>
+<nav id="tabs" aria-label="Inference stages"></nav>
+<div class="row" id="controls">
+  <div class="row"><button id="back">← Back</button><button id="next"></button></div>
+  <code id="position"></code>
+  <div class="row" id="block"><label>Layer <select id="layer"></select></label><label id="headLabel">Head <select id="head"></select></label></div>
+</div>
+<section>
+  <div class="row"><h2 id="sequence"></h2><p id="hint"></p></div>
+  <div id="tokens"></div>
+</section>
+<section id="panel"></section>
+<div id="attention" hidden>
+<main>
+  <section>
+    <div class="row"><h2>Attention weights</h2><code>A = softmax(QKᵀ / √d)</code></div>
+    <p>Rows are queries, columns are keys. Click a cell to inspect it.</p>
+    <canvas id="map" aria-label="Causal attention matrix"></canvas>
+    <div class="row"><small>0% <span class="bar"></span> 100% · √ scale</small><small>Blank = future token</small></div>
+  </section>
+  <section>
+    <div class="row">
+      <label>Query i <select id="query"></select></label>
+      <label>Key j <select id="key"></select></label>
+    </div>
+    <hr>
+    <h2>1. Match the query to a key</h2>
+    <p>Multiply corresponding dimensions, then sum and scale.</p>
+    <div id="match"></div>
+    <div class="math"><p>Score → softmax across all keys up to i</p><output id="score"></output></div>
+    <hr>
+    <h2>2. Mix the values</h2>
+    <p>Scale this value by its weight. Sum all weighted values in the row to get the head output.</p>
+    <div id="mix"></div>
+    <div class="math"><p>Head output before the output projection</p><output id="sum"></output></div>
+    <hr>
+    <div class="row"><small>Negative <span class="bar signed"></span> Positive</small><small>Hover for numbers</small></div>
+    <p>Each strip uses its own range. V, its contribution and the output share a range.</p>
+  </section>
+</main>
+<section>
+  <div class="row"><h2>Per-token projections</h2><code id="shape"></code></div>
+  <p>Rows are tokens; columns are head dimensions. Q and K include the rotary position encoding (RoPE). Each matrix uses its own color range.</p>
+  <div id="matrices"></div>
+</section>
+<section id="projection"></section>
+</div>
+<div id="tip" hidden></div>
+<script>
+function show({prompt, ids, vocab, temperature, topp}, steps) {
+    const $ = id => document.getElementById(id);
+    const n = steps.length, layers = steps[0].layers, d = layers[0].heads[0].q.length;
+    const dim = steps[0].embedding.length;
+    const piece = id => id === 1 ? 'BOS' : vocab[id].replaceAll(' ', '·').replaceAll('\n', '↵');
+    const labels = steps.map(s => piece(s.id));
+    const fmt = x => +x.toPrecision(5);
+    const stages = ['Prompt & IDs','Embedding','Attention','FFN','Logits','Softmax','Top-p'];
+    let stage = 0, i, j;
+    function add(parent, tag, text = '', cls = '') {
+        const el = document.createElement(tag);
+        el.className = cls;
+        el.textContent = text;
+        parent.append(el);
+        return el;
+    }
+    const tabs = stages.map((label, k) => {
+        const b = add($('tabs'), 'button', (k+1) + '  ' + label);
+        b.onclick = () => { stage = k; select(i,j); window.scrollTo(0,0); };
+        return b;
+    });
+    $('model').textContent = `${layers.length} layers · ${layers[0].heads.length} heads · ${dim} dimensions · ${vocab.length.toLocaleString()} IDs`;
+    const percent = a => a > 0 && a < .00005 ? '<0.01%' : (100 * a).toFixed(2) + '%';
+    const name = t => `${t} ${labels[t]}`;
+    const buttons = labels.map((label, t) => {
+        const b = document.createElement('button');
+        b.textContent = label;
+        add(b, 'small', steps[t].id);
+        b.onclick = () => select(t);
+        $('tokens').append(b);
+        return b;
+    });
+    $('sequence').textContent = `${n} input tokens`;
+    $('shape').textContent = `${n} × ${d} per head`;
+    function options(id, count, label) {
+        $(id).replaceChildren(...Array.from({length: count}, (_, i) => new Option(label(i), i)));
+    }
+    options('layer', layers.length, i => i);
+    options('head', layers[0].heads.length, i => i);
+    options('query', n, name);
+    $('layer').onchange = $('head').onchange = () => select(i, j);
+    $('query').onchange = () => select(+$('query').value);
+    $('key').onchange = () => select(i, +$('key').value);
+
+    // The same geometry drives drawing and pointer hit testing, including on narrow screens.
+    function grid(canvas, data, {map = false, range, highlight, detail} = {}) {
+        const h = data.length, w = map ? n : data[0].length;
+        const pad = map ? 82 : 0, width = 620 - pad, height = map ? width : h === 1 ? 32 : Math.min(520, Math.max(150, h * width / w));
+        const dx = width / w, dy = height / h;
+        canvas.width = 1240;
+        canvas.height = Math.round((height + pad) * 2);
+        const ctx = canvas.getContext('2d');
+        ctx.scale(2, 2);
+        ctx.translate(pad, pad);
+        if (!range && !map) range = maxAbs(data);
+        const stride = Math.ceil(15 / dy);
+        for (let y = 0; y < h; y++) {
+            if (map && y % stride === 0) {
+                ctx.font = '14px monospace';
+                ctx.textAlign = 'right';
+                ctx.fillStyle = '#53666e';
+                ctx.fillText(labels[y].slice(0, 8), -6, (y + .5)*dy + 5);
+                ctx.save();
+                ctx.rotate(-Math.PI/2);
+                ctx.textAlign = 'left';
+                ctx.fillText(labels[y].slice(0, 8), 6, (y + .5)*dx + 5);
+                ctx.restore();
+            }
+            for (let x = 0; x < data[y].length; x++) {
+                const v = data[y][x];
+                ctx.fillStyle = map ? weightColor(v) : blend([245,246,247], v < 0 ? [41,107,192] : [220,87,39], Math.abs(v)/range);
+                ctx.fillRect(x*dx, y*dy, dx, dy);
+            }
+        }
+        if (highlight !== undefined) {
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = '#183449';
+            ctx.strokeRect(0, highlight*dy, map ? (i+1)*dx : width, dy);
+            if (map) {
+                ctx.strokeStyle = '#ed9321';
+                ctx.lineWidth = 3;
+                ctx.strokeRect(j*dx, i*dy, dx, dy);
+            }
+        }
+        function cell(e) {
+            const rect = canvas.getBoundingClientRect();
+            const x = Math.floor(((e.clientX-rect.left)*620/rect.width - pad)/dx);
+            const y = Math.floor(((e.clientY-rect.top)*canvas.height/2/rect.height - pad)/dy);
+            if (data[y]?.[x] !== undefined) return [y,x];
+        }
+        const tip = $('tip');
+        canvas.onpointerleave = () => tip.hidden = true;
+        canvas.onpointermove = e => {
+            const hit = cell(e);
+            if (!hit) { tip.hidden = true; return; }
+            const [y,x] = hit, v = data[y][x];
+            tip.textContent = map ? `${name(y)} → ${name(x)}: ${percent(v)}` : `${h > 1 ? name(y) + ' · ' : ''}dim ${x}: ${v.toPrecision(6)}`;
+            if (detail) tip.textContent = `${detail(x,y)} = ${v.toPrecision(6)}`;
+            tip.hidden = false;
+            tip.style.left = Math.min(e.clientX + 12, innerWidth - tip.offsetWidth - 6) + 'px';
+            tip.style.top = Math.max(0, e.clientY - tip.offsetHeight - 10) + 'px';
+        };
+        if (map) canvas.onclick = e => { const hit = cell(e); if (hit) select(...hit); };
+    }
+    function maxAbs(data) {
+        let max = 0;
+        for (const row of data) for (const v of row) max = Math.max(max, Math.abs(v));
+        return max || 1;
+    }
+    function blend(lo, hi, t) {
+        return `rgb(${lo.map((x,k) => Math.round(x + (hi[k]-x)*t)).join(',')})`;
+    }
+    function weightColor(a) { return blend([238,246,245], [0,117,105], Math.sqrt(a)); }
+    function plot(id, label, data, options) {
+        const box = document.createElement('div');
+        if (id !== 'matrices') box.className = 'strip';
+        box.textContent = label;
+        const canvas = document.createElement('canvas');
+        canvas.setAttribute('aria-label', label);
+        box.append(canvas);
+        $(id).append(box);
+        grid(canvas, data, options);
+    }
+    function select(query, key) {
+        const l = +$('layer').value;
+        const rows = steps.map(s => s.layers[l].heads[$('head').value]);
+        i = query;
+        const {q, a, out} = rows[i];
+        j = key ?? a.indexOf(Math.max(...a));
+        const {k, v} = rows[j];
+        $('query').value = i;
+        options('key', i + 1, name);
+        $('key').value = j;
+        tabs.forEach((b,k) => b.classList.toggle('active', k === stage));
+        $('attention').hidden = stage !== 2;
+        $('panel').hidden = stage === 2;
+        $('block').hidden = stage !== 2 && stage !== 3;
+        $('headLabel').hidden = stage !== 2;
+        $('hint').textContent = stage === 2 ? 'Darker tokens receive more weight. Orange marks the selected key.' : 'Select a token to inspect its forward pass. Numbers are vocabulary IDs.';
+        $('position').textContent = `Position ${i} · ${labels[i]} · ID ${steps[i].id} · ${i < ids.length ? 'prompt' : 'generated'}`;
+        $('tip').hidden = true;
+        $('back').disabled = stage === 0;
+        $('next').disabled = stage === 6 && i === n-1;
+        $('next').textContent = stage === 6 ? (i === n-1 ? 'End of trace' : 'Next token →') : advance(1).label + ' →';
+        buttons.forEach((b,t) => {
+            b.classList.toggle('query', t === i);
+            b.classList.toggle('key', stage === 2 && t === j);
+            if (stage !== 2) {
+                b.style.background = t === i ? '#086b62' : t < ids.length ? '#e0efeb' : '#f3f0e6';
+                b.style.color = t === i ? 'white' : '#192e37';
+                b.title = `Position ${t} · ${t < ids.length ? 'prompt' : 'generated'}`;
+                return;
+            }
+            b.style.background = t <= i ? weightColor(a[t]) : 'white';
+            b.style.color = t > i ? '#89949a' : a[t] > .45 ? 'white' : '#192e37';
+            b.title = `${name(t)} · ${t <= i ? percent(a[t]) : 'masked'}`;
+        });
+        const s = steps[i], layer = s.layers[l];
+        $('panel').replaceChildren();
+        if (stage !== 2) {
+            render(s, layer, l);
+            return;
+        }
+        $('projection').replaceChildren();
+        add($('projection'), 'h2', 'All heads → output projection → residual');
+        add($('projection'), 'p', 'RMSNorm scales the input before Q, K and V are projected. The output projection mixes the heads, then adds back the original input.');
+        plot('projection','Layer input',[l ? s.layers[l-1].out : s.embedding]);
+        plot('projection','RMSNorm',[layer.norm]);
+        plot('projection','Joined heads',[layer.heads.flatMap(h => h.out)]);
+        plot('projection','Wₒ × heads',[layer.projected]);
+        plot('projection','Input + result',[layer.mid]);
+        grid($('map'), rows.map(r => r.a), {map:true, highlight:i});
+        for (const id of ['match','mix','matrices']) $(id).replaceChildren();
+        const products = q.map((x,c) => x*k[c]);
+        const dot = products.reduce((x,y) => x+y, 0);
+        plot('match', 'Q[i]', [q]);
+        plot('match', 'K[j]', [k]);
+        plot('match', 'Qᵢ ⊙ Kⱼ', [products], {
+            detail: c => `dim ${c}: ${q[c].toPrecision(5)} × ${k[c].toPrecision(5)}`
+        });
+        $('score').textContent = `${dot.toFixed(3)} / √${d} = ${(dot/Math.sqrt(d)).toFixed(3)} → ${percent(a[j])}`;
+        const range = maxAbs([v, out]);
+        plot('mix', 'V[j]', [v], {range});
+        plot('mix', 'Aᵢⱼ V[j]', [v.map(x => a[j]*x)], {
+            range, detail: c => `dim ${c}: ${a[j].toPrecision(5)} × ${v[c].toPrecision(5)}`
+        });
+        plot('mix', 'Out[i]', [out], {range});
+        $('sum').textContent = `Out[${i}] = A[${i}, 0:${i+1}] × V[0:${i+1}, :]`;
+        for (const [field, label] of [['q','Q · Queries'], ['k','K · Keys'], ['v','V · Values']]) {
+            plot('matrices', label, rows.map(r => r[field]), {highlight: field === 'q' ? i : j});
+        }
+    }
+    // Walk through both sublayers of every block before the final classifier.
+    function advance(dir) {
+        let l = +$('layer').value, k = stage + dir;
+        if (stage === 1 && dir > 0) l = 0;
+        if (stage === 4 && dir < 0) l = layers.length - 1;
+        if (stage === 3 && dir > 0 && l < layers.length-1) { l++; k = 2; }
+        if (stage === 2 && dir < 0 && l > 0) { l--; k = 3; }
+        return {l, k, label: stages[k] + (k === 2 || k === 3 ? ` · layer ${l}` : '')};
+    }
+    function move(dir) {
+        window.scrollTo(0,0);
+        if (stage === 6 && dir > 0) {
+            stage = 1;
+            $('layer').value = 0;
+            select(i+1);
+        } else {
+            const {l,k} = advance(dir);
+            stage = k;
+            $('layer').value = l;
+            select(i,j);
+        }
+    }
+    $('back').onclick = () => move(-1);
+    $('next').onclick = () => move(1);
+
+    const panel = $('panel');
+    const title = text => add(panel, 'h2', text);
+    const note = text => add(panel, 'p', text);
+    const math = text => add(panel, 'output', text, 'math');
+    const vector = (label, values) => plot('panel', label, [values]);
+    function legend() {
+        const p = note('Negative ');
+        add(p,'span','','bar signed');
+        p.append(' Positive · Each vector uses its own range. Hover for values.');
+    }
+    function inspect(count, describe) {
+        const label = add(panel, 'label', 'Inspect dimension ');
+        const slider = add(label, 'input');
+        slider.type = 'range';
+        slider.min = 0;
+        slider.max = count-1;
+        slider.value = 0;
+        const result = math('');
+        slider.oninput = () => result.textContent = describe(+slider.value);
+        slider.oninput();
+    }
+    function render(s, layer, l) {
+        const forced = i < ids.length - 1;
+        const next = `${piece(s.next)} · ID ${s.next}`;
+        if (stage === 0) {
+            title('Prompt → token IDs');
+            math(prompt || 'Empty prompt');
+            note('The tokenizer starts with BOS (ID 1), adds a leading space to nonempty text and merges pieces using vocabulary scores. A dot marks a space. Each piece maps to one ID.');
+            const pieces = add(panel,'div','','pieces');
+            ids.forEach((id,t) => {
+                const b = add(pieces,'button',piece(id),t === i ? 'query' : '');
+                add(b,'small',id);
+                b.disabled = t >= n;
+                b.onclick = () => select(t);
+            });
+            math(`[${ids.join(', ')}]`);
+            note(`The model consumes one ID per forward pass. At position ${i}, it reads ${labels[i]} (ID ${s.id}). ` +
+                (forced ? `The next ID is supplied by the prompt: ${s.next}. No sampling occurs.` :
+                'The prompt is complete, so the model can choose the next token.'));
+            if (ids.length > n) note('The trace ends before the entire prompt was processed. Increase -n to see sampling.');
+            note('Use the arrow buttons to walk through each layer, or jump to a stage above.');
+        } else if (stage === 1) {
+            title('Token ID → embedding');
+            note('An ID selects one row of the learned embedding table. The numbers in that row become the first layer’s input.');
+            math(`E [${vocab.length} × ${dim}]  →  E[${s.id}, :]  →  x [${dim}]`);
+            const width = Math.min(32,dim);
+            const data = [];
+            for (let start = 0; start < dim; start += width) data.push(s.embedding.slice(start,start+width));
+            grid(add(panel,'canvas','','matrix'), data, {detail: (x,y) => `E[${s.id}, ${y*width+x}]`});
+            note(`One continuous vector, wrapped every ${width} dimensions. Position enters later through the rotation of Q and K.`);
+            legend();
+        } else if (stage === 3) {
+            title(`Layer ${l} · feed-forward network`);
+            note('Unlike attention, this network transforms each token independently. First normalize the residual stream, then expand it along two paths.');
+            vector('After attention',layer.mid);
+            vector('RMSNorm',layer.ffnNorm);
+            math(`${dim} inputs → ${layer.gate.length} hidden units → ${dim} outputs`);
+            vector('Gate · W₁x',layer.gate);
+            vector('Up · W₃x',layer.up);
+            vector('SiLU(gate) ⊙ up',layer.hidden);
+            inspect(layer.hidden.length, c => `Unit ${c}: SiLU(${fmt(layer.gate[c])}) × ${fmt(layer.up[c])} = ${fmt(layer.hidden[c])}`);
+            note('SiLU(z) = z / (1 + exp(−z)). Project the gated vector back down and add it to the residual stream.');
+            vector('Down · W₂h',layer.down);
+            vector('Residual + down',layer.out);
+            note(l < layers.length-1 ? `This becomes the input to layer ${l+1}.` : 'This goes to the final RMSNorm and vocabulary classifier.');
+            legend();
+        } else if (stage === 4) {
+            title('Final hidden state → vocabulary logits');
+            note('The classifier takes one dot product per vocabulary ID. A logit is a score, not a probability. Here is the row for the next token in this run.');
+            vector('Last layer',s.layers.at(-1).out);
+            vector('Final RMSNorm',s.finalNorm);
+            vector(`Wcls[${s.next}]`,s.classifier);
+            vector('Products',s.finalNorm.map((x,c) => x*s.classifier[c]));
+            math(`Σ of ${dim} products = ${fmt(s.logits[s.next])}  →  ${next}`);
+            note(`${vocab.length.toLocaleString()} logits, ranked highest first. The highlighted row is the ${forced ? 'next prompt' : 'chosen'} token.`);
+            ranking(s);
+        } else if (forced || !s.probs) {
+            title(forced ? 'Prompt input · sampling skipped' : 'Greedy decoding · sampling skipped');
+            note(forced ? 'The next prompt ID overrides the prediction. Select the last prompt token or a generated token to see the sampler.' :
+                'At temperature 0, run.c picks the largest raw logit. It does not call softmax, draw a random number or apply top-p.');
+            math(`Next → ${next}`);
+        } else if (stage === 5) {
+            title('Temperature → softmax');
+            note('Divide each logit by the temperature, subtract the maximum for numerical stability, exponentiate, then divide by the sum across the entire vocabulary.');
+            math(`T = ${fmt(temperature)}    scaled logit = ${fmt(s.logits[s.next])} / ${fmt(temperature)} = ${fmt(s.logits[s.next]/temperature)}\nP(${piece(s.next)}) = exp(scaled logit − max) / Σ exp(scaled logits − max) = ${percent(s.probs[s.next])}`);
+            note(`The ${vocab.length.toLocaleString()} probabilities sum to ${s.probs.reduce((a,b) => a+b,0).toFixed(6)} before filtering. Small differences from 1 come from float32 rounding.`);
+            ranking(s);
+        } else {
+            const mass = s.mass ?? 1;
+            const order = s.kept ?? s.probs.map((_,id) => id);
+            title(s.kept ? 'Top-p → sample a token' : 'Full-distribution sampling');
+            if (s.kept) {
+                note('Sort probabilities from largest to smallest. Keep tokens until the running total exceeds p. The dark marker is p; the colored length is the mass kept.');
+                meter(0,mass,topp);
+                math(`p = ${fmt(topp)}  →  keep ${order.length} of ${vocab.length} tokens  →  ${percent(mass)} retained`);
+            } else {
+                note('Top-p is disabled. The sampler walks the full distribution in vocabulary ID order, not probability order.');
+            }
+            let start = 0;
+            for (const id of order) {
+                if (id === s.next) break;
+                start = Math.fround(start + Math.fround(s.probs[id]));
+            }
+            const end = Math.fround(start + Math.fround(s.probs[s.next]));
+            note('The random draw is the dark marker. The orange interval belongs to the selected token, after rescaling the retained probabilities to sum to one.');
+            meter(start/mass,end/mass,s.coin,true);
+            math(`Draw ${fmt(s.coin)}  →  [${fmt(start/mass)}, ${fmt(end/mass)})  →  ${next}\nProbability after filtering: ${percent(s.probs[s.next]/mass)}`);
+            note(s.next === 1 ? 'BOS ends this sequence.' : i+1 < n ? 'The chosen ID becomes the next input. Use Next token to look up its embedding.' : 'This was the final prediction. Increase -n to follow it through another pass.');
+            ranking(s);
+        }
+    }
+
+    function meter(start, end, marker, selected = false) {
+        const bar = add(panel,'div','','meter');
+        const segment = add(bar,'span','',selected ? 'pick' : '');
+        segment.style.marginLeft = `${start*100}%`;
+        segment.style.width = `${(end-start)*100}%`;
+        add(bar,'i').style.left = `${marker*100}%`;
+    }
+
+    function ranking(s) {
+        const probs = stage > 4, nucleus = stage === 6 && s.kept;
+        let order = s.logits.map((_,id) => id).sort((a,b) => s.logits[b]-s.logits[a]);
+        // Use the C sort order inside the nucleus, even when probabilities tie.
+        if (nucleus) {
+            const kept = new Set(s.kept);
+            order = s.kept.concat(order.filter(id => !kept.has(id)));
+        }
+        const table = add(add(panel,'div','','table'),'table');
+        const header = add(table,'tr');
+        const cols = ['Rank','Token','ID','Logit'];
+        if (probs) cols.push('P(token)');
+        if (nucleus) cols.push('Cumulative','After top-p');
+        for (const h of cols) add(header,'th',h);
+        const peak = probs ? s.probs[order[0]] : Math.max(Math.abs(s.logits[order[0]]), Math.abs(s.logits[order.at(-1)])) || 1;
+        let cdf = 0, previous = -1;
+        order.forEach((id,r) => {
+            if (probs) cdf = Math.fround(cdf + Math.fround(s.probs[id]));
+            const showKept = nucleus && s.kept.length <= 500 && r < s.kept.length;
+            if (r >= 12 && id !== s.next && !showKept && !(nucleus && Math.abs(r-s.kept.length) <= 1)) return;
+            if (previous !== r-1) add(add(table,'tr'),'td','…');
+            previous = r;
+            const cut = nucleus && r >= s.kept.length;
+            const row = add(table,'tr','',id === s.next ? 'chosen' : cut ? 'cut' : '');
+            const cells = [r+1,piece(id),id,s.logits[id].toFixed(4)];
+            if (probs) cells.push(percent(s.probs[id]));
+            if (nucleus) cells.push(percent(cdf),cut ? 'excluded' : percent(s.probs[id]/s.mass));
+            cells.forEach((value,c) => {
+                const td = add(row,'td',value);
+                if (c === (probs ? 4 : 3)) {
+                    const x = probs ? s.probs[id] : s.logits[id];
+                    td.style.background = `linear-gradient(90deg, ${x < 0 ? '#ccdafa' : '#9cd7cd'} ${100*Math.abs(x)/peak}%, transparent 0)`;
+                }
+            });
+        });
+        note('Scroll to inspect ranks. The next token is highlighted. Bar lengths are relative to the largest magnitude. An ellipsis marks omitted ranks.');
+    }
+    select(Math.min(ids.length,n)-1);
+}
+</script>
